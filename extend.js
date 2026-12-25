@@ -1,83 +1,108 @@
 // Fortnite Crew extension helper.
-// Step 1: open the Crew page in a private Chrome session, like incognito.
-//         Closing the window forgets the login, so you sign in on every run.
-// Step 2: click the join button (UNIRSE). It never clicks the first purchase's final payment.
-// Step 3: if Microsoft asks for sign-in, enter the email from account.json.
-//         You type the password or code yourself.
-// Step 4: after sign-in, get through Xbox's first-time screens if they appear:
-//         "Save & continue", and "Share additional data" + "Continue".
-// Step 5: back on the Crew page after sign-in, click UNIRSE once more.
-// Step 6: in the checkout, click "Agrega un método de pago", then the
-//         Visa/MasterCard option, if they are shown.
-// Step 7: fill in the name and billing address from account.json.
-//         You type the card number, expiry and CVV, and click Guardar yourself.
-// Step 8: once you are subscribed, run the extension rounds (see rounds.js).
-//         In those it does click Suscribirse; you type the CVV.
 //
-//   node extend.js      one extension round
-//   node extend.js 5    five rounds (6 at most); each one is a real charge
+// Opens the Crew page in a private Chrome session, like incognito: closing the window forgets
+// the login. Until you are subscribed it keeps looking at the page and does whatever it calls for:
+//   UNIRSE                        -> click it (again after the sign-in)
+//   Microsoft's sign-in           -> enter the email from account.json; you type the password or code
+//   Xbox's first-time screens     -> "Save & continue", "Share additional data" + "Continue"
+//   checkout without a saved card -> choose Visa/MasterCard, fill in the name and billing address;
+//                                    you type the card details and finish that first purchase
+// Once you are subscribed, it runs the extension rounds (see rounds.js). In those it does click
+// Suscribirse; you type the CVV.
+//
+//   node extend.js      buys 6 months in total; each one is a real charge
+//   node extend.js 2    buys 2 (from 1 to 6)
+// A first purchase made in the same run counts as one of them. Months bought in earlier runs do not.
 const { chromium } = require('playwright-core');
 const config = require('./config.json');
 const { email, billing = {} } = require('./account.json');
-const { extendRounds, microsoftFrames, MANAGE, EXTEND } = require('./rounds.js');
+const { extendRounds, microsoftFrames, dismissPopup, MANAGE, EXTEND } = require('./rounds.js');
 
-const rounds = Number(process.argv[2] ?? 1);
+const total = Number(process.argv[2] ?? 6);
 
-// Handles the screens in whatever order they show up, each one once.
-// Only on Xbox's own pages, so a similar button elsewhere is never clicked.
-// After a sign-in (joinAgain), also clicks the join button once the Crew page settles.
-// Returns true once the page shows that you are subscribed.
-async function afterFirstClick(page, join, joinAgain) {
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Waits until the page shows that you are subscribed. Returns how many months were bought
+// on the way (1 for a new subscription, else 0), or null if it never got there.
+async function untilSubscribed(page) {
+  const isVisible = (locator) => locator.first().isVisible().catch(() => false);
   const button = (name) => page.getByRole('button', { name, exact: true });
   const shareData = page.getByRole('radio', { name: 'Share additional data' });
-  const todo = new Map([
-    ['Save & continue', { marker: button('Save & continue'), run: () => button('Save & continue').click({ timeout: 10000 }) }],
-    ['Share additional data + Continue', {
-      marker: shareData,
-      run: async () => {
-        if ((await shareData.getAttribute('aria-checked')) !== 'true') await shareData.click({ timeout: 10000 });
-        await page.locator('[role=radio][aria-checked=true]', { hasText: 'Share additional data' }).waitFor({ timeout: 5000 });
-        await button('Continue').click({ timeout: 10000 });
-      },
-    }],
-  ]);
+  // The button's id in Xbox's own data; steadier than its class names or language.
+  const join = page.locator('button[data-m*=\'"id":"JoinButton"\']').first();
+  const emailBox = page.locator('#usernameEntry');
 
-  let checkout = [...CHECKOUT_STEPS];
+  let needJoin = true;
   let joinSeenAt = 0;
+  let signedIn = false;
+  let emailDone = false;
+  let bought = 0;
+  let checkout = [...CHECKOUT_STEPS];
+  let last = '';
+  const say = (text) => {
+    if (text !== last) console.log(text);
+    last = text;
+  };
+
   const deadline = Date.now() + 30 * 60 * 1000; // time to sign in and type the card
   while (Date.now() < deadline && !page.isClosed()) {
-    if (/(^|\.)(xbox|xboxlive)\.com$/.test(new URL(page.url()).hostname)) {
-      if (await page.locator(`${MANAGE}, ${EXTEND}`).first().isVisible().catch(() => false)) return true;
-      for (const [name, screen] of todo) {
-        if (!(await screen.marker.isVisible().catch(() => false))) continue;
-        todo.delete(name);
-        joinSeenAt = 0;
-        await screen.run().then(
-          () => console.log('Done:', name),
-          (err) => console.log(`Could not finish "${name}", do it yourself in Chrome. (${err.message.split('\n')[0]})`),
-        );
-      }
-      for (const step of checkout) {
-        if (!(await doCheckoutStep(page, step))) continue;
-        checkout = checkout.slice(checkout.indexOf(step) + 1);
-        joinAgain = false; // the checkout is already open
-        if (!checkout.length) console.log('Now type the card number, expiry and CVV in Chrome yourself.');
-        break;
-      }
-      // Wait until the button has been there for 4 seconds, in case a setup screen is still loading.
-      if (joinAgain && (await join.isVisible().catch(() => false))) {
-        joinSeenAt ||= Date.now();
-        if (Date.now() - joinSeenAt > 4000) {
-          joinAgain = false;
-          await clickJoin(join).catch(() => console.log('Could not click UNIRSE again, do it yourself in Chrome.'));
+    try {
+      const host = new URL(page.url()).hostname;
+      if (host === 'login.live.com') {
+        needJoin = true; // the Crew page comes back with UNIRSE after the sign-in
+        signedIn = true;
+        if (!emailDone && email && (await isVisible(emailBox))) {
+          await emailBox.fill(email, { timeout: 5000 });
+          await emailBox.press('Enter', { timeout: 5000 });
+          emailDone = true;
+          say('Email entered. Type your password or code in Chrome.');
         }
-      } else {
-        joinSeenAt = 0;
+      } else if (/(^|\.)(xbox|xboxlive)\.com$/.test(host)) {
+        // Only on Xbox's own pages, so a similar button elsewhere is never clicked.
+        if (await isVisible(page.locator(`${MANAGE}, ${EXTEND}`))) return bought;
+
+        if (await isVisible(button('Save & continue'))) {
+          joinSeenAt = 0;
+          await button('Save & continue').click({ timeout: 5000 });
+          say('Done: Save & continue');
+        } else if (await isVisible(shareData)) {
+          joinSeenAt = 0;
+          if ((await shareData.getAttribute('aria-checked')) !== 'true') await shareData.click({ timeout: 5000 });
+          await page.locator('[role=radio][aria-checked=true]', { hasText: 'Share additional data' }).waitFor({ timeout: 5000 });
+          await button('Continue').click({ timeout: 5000 });
+          say('Done: Share additional data + Continue');
+        } else {
+          for (const step of checkout) {
+            if (!(await doCheckoutStep(page, step))) continue;
+            checkout = checkout.slice(checkout.indexOf(step) + 1);
+            needJoin = false; // the checkout is already open
+            if (!checkout.length) say('Now type the card number, expiry and CVV in Chrome yourself.');
+            break;
+          }
+          if (needJoin && (await isVisible(join))) {
+            joinSeenAt ||= Date.now();
+            // After the sign-in, wait a little in case a setup screen is still loading.
+            if (Date.now() - joinSeenAt > (signedIn ? 4000 : 500)) {
+              const text = (await join.innerText({ timeout: 5000 })).replace(/\s+/g, ' ').trim();
+              await join.click({ timeout: 5000 });
+              needJoin = false;
+              if (signedIn) bought = 1; // this one opens the checkout of a new subscription
+              say(`Clicked: ${text}`);
+            }
+          } else {
+            joinSeenAt = 0;
+          }
+        }
       }
+    } catch (err) {
+      if (page.isClosed()) break;
+      say(`Something was in the way, trying again: ${err.message.split('\n')[0]}`);
+      // Never while the checkout is open: that would close it.
+      if (needJoin) await dismissPopup(page);
     }
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await sleep(500);
   }
-  return false;
+  return null;
 }
 
 // Form field id -> key in account.json "billing". Never put card numbers here.
@@ -103,29 +128,21 @@ const CHECKOUT_STEPS = [
 ];
 
 // The checkout can sit in a frame inside the Xbox page, so look in every Microsoft frame.
-// Returns true once the step's element has been found, whether or not the step worked.
+// Returns true once the step is done; a step that fails throws and is tried again later.
 async function doCheckoutStep(page, { name, selector, run }) {
   for (const frame of microsoftFrames(page)) {
     const target = frame.locator(selector).first();
     if (!(await target.isVisible().catch(() => false))) continue;
-    await (run ? run(frame) : target.click({ timeout: 10000 })).then(
-      () => console.log('Done:', name),
-      () => console.log(`Could not finish "${name}", do it yourself in Chrome.`),
-    );
+    await (run ? run(frame) : target.click({ timeout: 5000 }));
+    console.log('Done:', name);
     return true;
   }
   return false;
 }
 
-async function clickJoin(join) {
-  await join.waitFor({ state: 'visible', timeout: 20000 });
-  console.log('Clicking:', (await join.innerText()).replace(/\s+/g, ' ').trim());
-  await join.click({ timeout: 10000 });
-}
-
 async function main() {
-  if (!Number.isInteger(rounds) || rounds < 1 || rounds > 6) {
-    throw new Error('Use a number of rounds from 1 to 6, for example: node extend.js 5');
+  if (!Number.isInteger(total) || total < 1 || total > 6) {
+    throw new Error('Use a number of months from 1 to 6, for example: node extend.js 2');
   }
   const browser = await chromium.launch({ channel: 'chrome', headless: false });
   const context = await browser.newContext({ viewport: null });
@@ -151,32 +168,21 @@ async function main() {
 }
 
 async function run(page) {
-  await page.goto(config.url, { waitUntil: 'domcontentloaded' });
-  console.log('Opened:', await page.title());
-
-  // The button's id in Xbox's own data; steadier than its class names or language.
-  const join = page.locator('button[data-m*=\'"id":"JoinButton"\']').first();
-  await clickJoin(join);
-
-  const signingIn = await page
-    .waitForURL((u) => u.hostname === 'login.live.com', { timeout: 15000, waitUntil: 'commit' })
-    .then(() => true, () => false);
-  if (signingIn) {
-    // Microsoft may show an account picker instead of the email box; then you pick the account.
-    const emailBox = page.locator('#usernameEntry');
-    const askedForEmail = await emailBox
-      .waitFor({ state: 'visible', timeout: 10000 })
-      .then(() => true, () => false);
-    if (askedForEmail && email) {
-      await emailBox.fill(email);
-      await emailBox.press('Enter');
-      console.log('Email entered. Type your password or code in Chrome.');
-    } else {
-      console.log('Finish the sign-in yourself in Chrome.');
+  for (let i = 1; ; i++) {
+    try {
+      await page.goto(config.url, { waitUntil: 'domcontentloaded' });
+      break;
+    } catch (err) {
+      if (i === 5 || page.isClosed()) throw err;
+      console.log('The Crew page did not load, trying again.');
+      await sleep(3000);
     }
   }
-
-  if (await afterFirstClick(page, join, signingIn)) await extendRounds(page, rounds, config.price);
+  console.log('Opened:', await page.title());
+  const bought = await untilSubscribed(page);
+  if (bought === null) return;
+  if (bought) console.log(`The first month is bought. That is 1 of ${total}.`);
+  await extendRounds(page, total - bought, config.price);
 }
 
 main().catch((err) => {
