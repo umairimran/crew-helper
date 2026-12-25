@@ -3,23 +3,28 @@
 //
 //   Crew page:        checkout open -> Suscribirse (you type the CVV)
 //                     Extender      -> click it
+//                     UNIRSE        -> not subscribed any more, so click that instead
 //                     only Administrar -> the subscription is active, so cancel it:
-//   Management page:  confirm pop-up -> confirm / Cancel button -> click / Manage -> click
+//   Cancel page:      pop-up -> confirm / "Cancel subscription" row -> click
+//                     (opened by its link; Subscriptions -> Manage is only the backup)
 //
 // A click that fails or is covered by a pop-up is logged, the pop-up is closed, and the pages
 // are looked at again. The one thing never repeated is Suscribirse: once per round, at most.
-const fs = require('fs');
-const path = require('path');
-
-const SERVICES_URL = 'https://account.microsoft.com/services?lang=en-US';
+// Ways to reach the cancel button, tried in this order until one works.
+const CANCEL_PAGES = [
+  'https://account.microsoft.com/services/fortnite/details#billing', // has the "Cancel subscription" row
+  'https://account.microsoft.com/services/fortnite/cancel?fref=billing-cancel', // where that row leads: the pop-up
+  'https://account.microsoft.com/services?lang=en-US', // all subscriptions, with a Manage button
+];
 const MANAGE = '[data-m*=\'"id":"ManageButton"\']:visible';
 const EXTEND = '[data-m*=\'"id":"ExtendButton"\']:visible';
+const JOIN = '[data-m*=\'"id":"JoinButton"\']:visible';
+
+const CONFIRM = '#cancel-select-cancel, [role=dialog] button[aria-label="Cancel subscription"]';
 
 class Stop extends Error {}
 
 const DEFAULTS = {
-  // Link of the page with the Cancel button, saved the first time. Kept out of Git: it may identify you.
-  manageUrlFile: path.join(__dirname, 'manage-url.txt'),
   look: 1000, // pause between looks
   click: 5000, // longest wait for one click
   settle: 5000, // Administrar can show up before Extender does
@@ -93,9 +98,13 @@ async function untilSubscribeClicked(page, account, crewUrl, price, opt) {
         say('The checkout did not open. Reloading the Crew page.');
         loadedAt = 0;
       } else if (await isVisible(page.locator(EXTEND))) {
-        await clickExtend(page, price, opt);
+        await clickBuy(page, EXTEND, price, opt);
         checkoutUntil = Date.now() + opt.checkout;
         last = '';
+      } else if (Date.now() - loadedAt > opt.settle && (await isVisible(page.locator(JOIN)))) {
+        say('Crew page shows UNIRSE, so there is no subscription to extend. Buying it first.');
+        await clickBuy(page, JOIN, price, opt);
+        checkoutUntil = Date.now() + opt.checkout;
       } else if (Date.now() - loadedAt > opt.settle && Date.now() > restUntil && (await isVisible(page.locator(MANAGE)))) {
         say('Crew page shows only Administrar, so the subscription is active. Cancelling it.');
         if (await account.workOnCancel()) {
@@ -121,12 +130,12 @@ async function untilSubscribeClicked(page, account, crewUrl, price, opt) {
   throw new Stop('Could not get to the payment in time. Nothing was paid in this round, but the subscription may be cancelled.');
 }
 
-async function clickExtend(page, price, opt) {
-  const extend = page.locator(EXTEND).first();
-  const offered = clean(await extend.innerText({ timeout: opt.click }));
+async function clickBuy(page, selector, price, opt) {
+  const buy = page.locator(selector).first();
+  const offered = clean(await buy.innerText({ timeout: opt.click }));
   if (!/\d/.test(offered)) throw new Error('the price is still loading');
-  if (!offered.includes(price)) throw new Stop(`The Extend price is not ${price}: "${offered}". Nothing was paid.`);
-  await extend.click({ timeout: opt.click });
+  if (!offered.includes(price)) throw new Stop(`The price on the Crew page is not ${price}: "${offered}". Nothing was paid.`);
+  await buy.click({ timeout: opt.click });
   console.log('Clicked:', offered);
 }
 
@@ -193,7 +202,8 @@ class AccountTab {
   forget() {
     this.progressAt = 0; // 0 = nothing useful open
     this.cancelClicks = 0;
-    this.trySaved = true;
+    this.manageClicks = 0;
+    this.nextPage = 0;
   }
 
   async ensureOpen() {
@@ -204,20 +214,14 @@ class AccountTab {
     return this.tab;
   }
 
-  savedUrl() {
-    if (!fs.existsSync(this.opt.manageUrlFile)) return null;
-    const url = fs.readFileSync(this.opt.manageUrlFile, 'utf8').trim();
-    return url.startsWith('https://account.microsoft.com/') ? url : null;
-  }
-
-  // Switches between the saved link and the Subscriptions page, so a dead link is no problem.
   async open() {
-    const saved = this.trySaved && this.savedUrl();
-    this.trySaved = !this.trySaved;
+    const url = CANCEL_PAGES[this.nextPage++];
+    console.log('Opening:', url);
     this.cancelClicks = 0;
     this.progressAt = Date.now();
-    console.log(saved ? 'Opening the saved manage page.' : 'Opening the Subscriptions page.');
-    await this.tab.goto(saved || SERVICES_URL, { waitUntil: 'domcontentloaded' });
+    // Going to a #link that is already open does not load it again, so reload it then.
+    if (this.tab.url() === url) await this.tab.reload({ waitUntil: 'domcontentloaded' });
+    else await this.tab.goto(url, { waitUntil: 'domcontentloaded' });
   }
 
   // Returns true when there is nothing left to cancel and the Crew page should be looked at again.
@@ -225,7 +229,14 @@ class AccountTab {
     const { opt } = this;
     const tab = await this.ensureOpen();
     try {
-      if (!this.progressAt) await this.open();
+      if (!this.progressAt) {
+        if (this.nextPage === CANCEL_PAGES.length) {
+          console.log('There is nothing to cancel on any page. Checking the Crew page.');
+          this.forget();
+          return true;
+        }
+        await this.open();
+      }
       const result = await this.act(tab);
       if (result === 'done') {
         this.forget();
@@ -235,7 +246,8 @@ class AccountTab {
     } catch (err) {
       if (tab.isClosed()) return false; // opened again on the next look
       console.log('Something was in the way on the management page, trying again:', firstLine(err));
-      await dismissPopup(tab);
+      // The cancel pop-up itself must stay open.
+      if (!(await isVisible(tab.locator(CONFIRM)))) await dismissPopup(tab);
     }
     const signingIn = !tab.isClosed() && /(^|\.)login\./.test(new URL(tab.url()).hostname);
     if (signingIn && Date.now() - this.progressAt > opt.settle && !this.askedSignIn) {
@@ -248,54 +260,71 @@ class AccountTab {
 
   async act(tab) {
     const { opt } = this;
-    // Only trusted after our own click on Fortnite's Cancel button, never for another subscription.
-    const confirm = tab.locator('#cancel-select-cancel').first();
-    if (this.cancelClicks && (await isVisible(confirm))) {
+    // "Are you sure you want to cancel?" Only trusted on Fortnite's own pages or after our own
+    // click on Fortnite's row, so another subscription is never cancelled.
+    const onFortnite = tab.url().startsWith('https://account.microsoft.com/services/fortnite/');
+    const confirm = tab.locator(CONFIRM).first();
+    if ((onFortnite || this.cancelClicks) && (await isVisible(confirm))) {
       await confirm.click({ timeout: opt.click });
+      console.log('Clicked: Cancel subscription in the "Are you sure" pop-up');
       await confirm.waitFor({ state: 'hidden', timeout: opt.stale });
       console.log('Cancelled. Going back to the Crew page for Extender.');
       return 'done';
     }
 
-    const cancel = tab.locator('button[data-bi-id="Fortnite-billing-cancel"]').first();
+    // The whole row is the button. It carries Fortnite's own id, so another subscription is never cancelled.
+    const cancel = tab.locator('[data-bi-id="Fortnite-billing-cancel"]').filter({ visible: true }).first();
     if (await isVisible(cancel)) {
-      if (this.cancelClicks >= 2) {
+      if (this.cancelClicks >= 3) {
         console.log('Microsoft does not let it cancel, so it is probably cancelled already. Checking the Crew page.');
         return 'done';
       }
-      this.saveUrl(tab.url());
-      await cancel.click({ timeout: opt.click });
-      this.cancelClicks++;
-      console.log('Clicked: Cancel subscription (Fortnite Crew)');
+      // A different way each time, in case the page ignores one: mouse, keyboard, then the button inside.
+      const way = this.cancelClicks++;
+      if (way === 0) await cancel.getByText('Cancel subscription', { exact: true }).last().click({ timeout: opt.click });
+      else if (way === 1) await cancel.press('Enter', { timeout: opt.click });
+      else await cancel.evaluate((el) => (el.querySelector('button') || el).click());
+      console.log(`Clicked: Cancel subscription (Fortnite Crew)${way ? `, way ${way + 1}` : ''}`);
       await appears(confirm, opt.settle);
       return 'progress';
     }
 
     const title = tab.locator('[id^="drawerHeaderTitle"]').filter({ hasText: /^\s*Fortnite Crew\s*$/ }).first();
     if (!(await isVisible(title))) return 'nothing';
+
+    // Found by its text, because the button's own labels change once the row is open.
+    // The box is the smallest one around the title with a "Manage" in it, and it must hold
+    // no other subscription's title.
+    const card = title.locator('xpath=ancestor::*[.//*[normalize-space()="Manage"]][1]');
+    const alone = (await card.count()) && (await card.locator('[id^="drawerHeaderTitle"]').count()) === 1;
+    const manage = card.getByText('Manage', { exact: true }).filter({ visible: true }).first();
+    if (alone && (await isVisible(manage))) return this.clickManage(tab, manage, cancel);
+
+    // Not shown yet: open the row and look again next time.
     const toggle = tab.locator(`[role=button][aria-labelledby="${await title.getAttribute('id')}"]`).first();
-    if (await isVisible(toggle)) {
-      if ((await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click({ timeout: opt.click });
-      const drawer = tab.locator(`[id="${await toggle.getAttribute('aria-controls')}"]`);
-      const inDrawer = drawer.locator('button, a').filter({ hasText: /^\s*Manage\s*$/ }).first();
-      if (await appears(inDrawer, 3000)) return this.clickManage(inDrawer, cancel);
+    if ((await isVisible(toggle)) && (await toggle.getAttribute('aria-expanded')) === 'false') {
+      await toggle.click({ timeout: opt.click });
+      console.log('Opened the Fortnite Crew row.');
+    } else if (!this.toldNoManage) {
+      this.toldNoManage = true;
+      console.log('Fortnite Crew is on the page, but there is no Manage button yet.');
     }
-    const inRow = tab.locator('button[data-bi-id="Fortnite-billing"]').first();
-    if (await isVisible(inRow)) return this.clickManage(inRow, cancel);
     return 'nothing';
   }
 
-  async clickManage(button, cancel) {
-    await button.click({ timeout: this.opt.click });
-    console.log('Clicked: Manage (Fortnite Crew)');
+  async clickManage(tab, manage, cancel) {
+    // The page can ignore a click while it is still loading, so take turns between three ways.
+    const way = this.manageClicks++ % 3;
+    const popup = tab.waitForEvent('popup', { timeout: this.opt.settle }).catch(() => null);
+    if (way === 0) await manage.click({ timeout: this.opt.click });
+    else if (way === 1) await manage.locator('xpath=ancestor-or-self::*[self::button or self::a or @role="button" or @role="link"][1]').press('Enter', { timeout: this.opt.click });
+    else await manage.evaluate((el) => el.click());
+    console.log(`Clicked: Manage (Fortnite Crew)${way ? `, way ${way + 1}` : ''}`);
+    if (await appears(cancel, this.opt.settle)) return 'progress';
+    const opened = await popup;
+    if (opened) this.tab = opened; // it opened in a new tab, so go on there
     // Without a Cancel button this is no progress, so the page goes stale and is opened again.
-    return (await appears(cancel, this.opt.settle)) ? 'progress' : 'nothing';
-  }
-
-  saveUrl(url) {
-    if (!url.startsWith('https://account.microsoft.com/') || url === SERVICES_URL || url === this.savedUrl()) return;
-    fs.writeFileSync(this.opt.manageUrlFile, url + '\n');
-    console.log('Saved the manage page link for next time.');
+    return 'nothing';
   }
 }
 
