@@ -1,0 +1,12 @@
+{
+  "name": "crew-helper",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node crew.js",
+    "check": "node crew.js --check"
+  },
+  "dependencies": {
+    "playwright-core": "^1.66.1"
+  }
+}
