@@ -26,6 +26,8 @@ const LOGIN = /^(login\.live\.com|account\.live\.com|login\.microsoftonline\.com
 const CONFIRM = '#cancel-select-cancel, [role=dialog] button[aria-label="Cancel subscription"]';
 
 class Stop extends Error {}
+// Stopped while it is certain that nothing was charged in this round, so it can be tried again later.
+class NotPaid extends Stop {}
 
 const DEFAULTS = {
   look: 1000, // pause between looks
@@ -35,16 +37,27 @@ const DEFAULTS = {
   checkout: 30000, // for the checkout to open after Extender
   cancelRest: 60000, // after cancelling, give Extender this long before cancelling again
   signIn: 5 * 60 * 1000,
+  signInSheet: 10 * 60 * 1000, // longest wait for you to sign in, when more emails are waiting
   round: 15 * 60 * 1000, // to get from the start of a round to Suscribirse
   paidPoll: 15000,
-  paid: 60 * 60 * 1000, // to type the CVV and for the purchase to finish
+  paid: 60 * 60 * 1000, // to add a card, type the CVV and for the purchase to finish
+  paidSheet: 10 * 60 * 1000, // with a Google Sheet, when no form is open that waits for you
   remind: 3 * 60 * 1000,
+  checkoutTries: 5, // Extender clicked this often without a checkout: give up for now
 };
 
 const clean = (text) => text.replace(/\s+/g, ' ').trim();
 const firstLine = (err) => err.message.split('\n')[0];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const isVisible = (locator) => locator.first().isVisible().catch(() => false);
+// A frozen page never answers, so looking at it must have a limit too.
+const soon = (promise, ms = 15000) => {
+  let timer;
+  const limit = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('The page is frozen.')), ms);
+  });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+};
+const isVisible = (locator) => soon(locator.first().isVisible()).catch(() => false);
 const appears = (locator, timeout) =>
   locator.first().waitFor({ state: 'visible', timeout }).then(() => true, () => false);
 
@@ -60,8 +73,56 @@ async function enterEmail(page, email) {
   return true;
 }
 
+const PASSWORD_BOX = '#i0118, input[name="passwd"], input[type="password"]';
+
+// Microsoft can offer to send a code first, with "Use your password" below it. Clicks that, never
+// "Send code". Returns true when the password box is there.
+async function showPasswordBox(page) {
+  if (!onLogin(page)) return false;
+  if (await isVisible(page.locator(PASSWORD_BOX))) return true;
+  const usePassword = page.getByRole('button', { name: /^\s*(use (your|my) password( instead)?|us(a|ar|e) (la |tu |su |mi )?contraseña)\s*$/i }).first();
+  if (await isVisible(usePassword)) {
+    await usePassword.click({ timeout: 5000 });
+    console.log('Clicked: Use your password');
+    return appears(page.locator(PASSWORD_BOX), 5000);
+  }
+  return false;
+}
+
+// Enters the password once per tab, so a wrong one is never sent again and again.
+const passwordAttempts = new WeakSet();
+
+async function enterPassword(page, password) {
+  if (!password || !onLogin(page)) return false;
+
+  if (passwordAttempts.has(page)) return false;
+  if (!(await showPasswordBox(page))) return false;
+
+  const box = page.locator(PASSWORD_BOX).first();
+  if (await box.inputValue()) return false;
+
+  await box.fill(password, { timeout: 5000 });
+  passwordAttempts.add(page);
+  await box.press('Enter', { timeout: 5000 });
+  console.log('Password submitted. If Microsoft wants a code or does not accept it, finish the sign-in in Chrome.');
+  return true;
+}
+
 function microsoftFrames(page) {
   return page.frames().filter((f) => /^https:\/\/([\w-]+\.)*(xbox|microsoft)\.com\//.test(f.url()));
+}
+
+// True while the checkout has something for you to fill in, like a card, a CVV or the bank's own
+// check. The page must not be refreshed then. Only looks, never types.
+async function formOpen(page) {
+  const fields = ['hidden', 'button', 'submit', 'checkbox', 'radio'].map((t) => `:not([type=${t}])`).join('');
+  const wanted = `input${fields}, select, #displayId_credit_card_visa_mc, button:has-text("Agrega un método de pago")`;
+  for (const frame of page.frames()) {
+    // The Crew page itself has other fields, like the search box, so only its pop-ups count.
+    const area = frame === page.mainFrame() ? frame.locator('[role=dialog], [aria-modal=true]') : frame.locator('body');
+    if (await soon(area.locator(wanted).filter({ visible: true }).count(), 5000).catch(() => 0)) return true;
+  }
+  return false;
 }
 
 // Closes a pop-up that is in the way. Only presses buttons that say close or no.
@@ -80,8 +141,11 @@ async function extendRounds(page, account, rounds, price, crewUrl, progress) {
   for (let n = 1; n <= rounds; n++) {
     console.log(`--- Round ${n} of ${rounds}`);
     await untilSubscribeClicked(crew, account, crewUrl, price, opt);
-    const date = await untilPaid(account, crewUrl, opt);
+    progress.paying = true; // from here on a charge is possible until it is confirmed
+    const date = await untilPaid(crew, account, crewUrl, opt);
+    progress.paying = false;
     progress.bought++;
+    await progress.onBought?.();
     console.log(`Round ${n} done: the payment went through.${date ? ` Next charge on ${date}.` : ''}`);
   }
 }
@@ -102,6 +166,14 @@ async function crewTab(crew, context) {
 async function untilSubscribeClicked(crew, account, crewUrl, price, opt) {
   let deadline = Date.now() + opt.round;
   let loadedAt = 0; // 0 = the Crew page needs a (re)load
+  let formSince = 0; // since when you have a form open in the checkout
+  let signInUntil = 0; // how long to wait for you to sign in again
+  const waitForSignIn = () => {
+    signInUntil ||= Date.now() + (account.unattended ? opt.signInSheet : opt.paid);
+    if (Date.now() > signInUntil) throw new NotPaid('Microsoft wanted a new sign-in and it was not finished in time. Nothing was paid in this round.');
+    deadline = Date.now() + opt.round;
+  };
+  let refused = 0; // times the checkout did not open
   let checkoutUntil = 0; // while the checkout is opening, leave the Crew page alone
   let restUntil = 0; // while Extender is expected after cancelling
   let failures = 0; // clicks in a row that did not work
@@ -131,19 +203,36 @@ async function untilSubscribeClicked(crew, account, crewUrl, price, opt) {
         // Signed out during the run. Leave the page alone while you type; this does not use up the round's time.
         say('Microsoft wants you to sign in again. Type your password or code in Chrome.');
         await enterEmail(page, account.email);
-        deadline = Date.now() + opt.round;
+        await enterPassword(page, account.password);
+        waitForSignIn();
         loadedAt = Date.now();
         checkoutUntil = 0;
         await sleep(opt.look);
         continue;
       }
 
+      if (!account.signingIn) signInUntil = 0;
+
       if (await clickSubscribe(page, account, price, opt)) return;
+
+      if (checkoutUntil && (await formOpen(page))) {
+        formSince ||= Date.now();
+        if (Date.now() - formSince > opt.paid) throw new NotPaid('The card was not added in time. Nothing was paid in this round.');
+        say('Waiting for you: fill in the card in Chrome. I will not refresh the page, and go on when you are done.');
+        checkoutUntil = Date.now() + opt.checkout;
+        deadline = Date.now() + opt.round;
+        await sleep(opt.look);
+        continue;
+      }
+      formSince = 0;
 
       if (Date.now() < checkoutUntil) {
         // Still opening: only look for Suscribirse.
       } else if (checkoutUntil) {
-        say('The checkout did not open. Reloading the Crew page.');
+        if (++refused >= opt.checkoutTries) {
+          throw new NotPaid(`Microsoft did not open the purchase after ${refused} tries. Nothing was paid in this round.`);
+        }
+        console.log(`The purchase did not open (try ${refused} of ${opt.checkoutTries}). Refreshing the page.`);
         loadedAt = 0;
       } else if (await isVisible(page.locator(EXTEND))) {
         await clickBuy(page, EXTEND, price, opt);
@@ -161,7 +250,7 @@ async function untilSubscribeClicked(crew, account, crewUrl, price, opt) {
           loadedAt = 0;
           await page.bringToFront();
         } else if (account.signingIn) {
-          deadline = Date.now() + opt.round;
+          waitForSignIn();
         } else if (Date.now() - loadedAt > opt.stale * 3) {
           loadedAt = 0; // have a fresh look at the Crew page now and then
         }
@@ -183,14 +272,14 @@ async function untilSubscribeClicked(crew, account, crewUrl, price, opt) {
     }
     await sleep(opt.look);
   }
-  throw new Stop('Could not get to the payment in time. Nothing was paid in this round, but the subscription may be cancelled.');
+  throw new NotPaid('Could not get to the payment in time. Nothing was paid in this round, but the subscription may be cancelled.');
 }
 
 async function clickBuy(page, selector, price, opt) {
   const buy = page.locator(selector).first();
   const offered = clean(await buy.innerText({ timeout: opt.click }));
   if (!/\d/.test(offered)) throw new Error('the price is still loading');
-  if (!offered.includes(price)) throw new Stop(`The price on the Crew page is not ${price}: "${offered}". Nothing was paid.`);
+  if (!offered.includes(price)) throw new NotPaid(`The price on the Crew page is not ${price}: "${offered}". Nothing was paid.`);
   await buy.click({ timeout: opt.click });
   console.log('Clicked:', offered);
 }
@@ -204,7 +293,7 @@ async function clickSubscribe(page, account, price, opt) {
     const prices = (await frame.locator('[itemprop=price]').allInnerTexts()).map(clean).filter(Boolean);
     if (!prices.length) return false; // still loading
     if (!prices.every((p) => p.includes(price))) {
-      throw new Stop(`The checkout price is not ${price}: "${prices.join(' / ')}". Nothing was paid.`);
+      throw new NotPaid(`The checkout price is not ${price}: "${prices.join(' / ')}". Nothing was paid.`);
     }
     // Opening a tab later would take the focus while you type the CVV.
     await account.ensureOpen();
@@ -223,10 +312,13 @@ async function clickSubscribe(page, account, price, opt) {
 
 // Watches in the second tab, so the tab where you type the CVV is never touched. It never pays
 // again by itself: a declined card or wrong CVV is yours to sort out in Chrome, and then it goes on.
-async function untilPaid(account, crewUrl, opt) {
-  const deadline = Date.now() + opt.paid;
+async function untilPaid(crew, account, crewUrl, opt) {
+  const last = Date.now() + opt.paid;
+  const patience = Math.min(opt.paidSheet, opt.paid);
+  let deadline = account.unattended ? Date.now() + patience : last;
   let remindAt = Date.now() + opt.remind;
   account.readings = 0;
+  let offers = 0; // times in a row that Extender was still offered, which means not paid
   while (Date.now() < deadline) {
     await sleep(opt.paidPoll);
     const check = await account.checkPaid(crewUrl);
@@ -234,19 +326,25 @@ async function untilPaid(account, crewUrl, opt) {
       account.forget();
       return check.date;
     }
+    // You are still typing, so there is no hurry.
+    if (!crew.page.isClosed() && (await formOpen(crew.page))) deadline = Math.min(last, Math.max(deadline, Date.now() + patience));
+    offers = check.state === 'Extender' ? offers + 1 : 0;
     if (Date.now() > remindAt) {
       remindAt = Date.now() + opt.remind;
       console.log(`Not paid yet (the Crew page shows: ${check.state}). Finish the payment in Chrome. I will go on by myself after that.`);
     }
   }
+  if (offers >= 3) throw new NotPaid('The payment did not go through. Extender is still offered.');
   throw new Stop('Could not confirm the payment. Check in Chrome whether you were charged before running again.');
 }
 
 // The second tab. Each call does one thing, picked from what the page shows at that moment.
 class AccountTab {
-  constructor(context, email, options = {}) {
+  constructor(context, email, password, unattended = false, options = {}) {
     this.context = context;
     this.email = email;
+    this.unattended = unattended; // more emails are waiting after this one
+    this.password = password; // empty: you type it in Chrome
     this.opt = { ...DEFAULTS, ...options };
     this.tab = null;
     this.chargeDate = null; // last "Next charge on" date seen
@@ -330,6 +428,7 @@ class AccountTab {
       if (onLogin(tab)) {
         // You are signing in here, so leave the page alone.
         await enterEmail(tab, this.email);
+        await enterPassword(tab, this.password);
         return { paid: false, state: 'sign-in needed in the second tab' };
       }
       state = await this.readCrew(crewUrl);
@@ -379,6 +478,7 @@ class AccountTab {
         await this.open();
       }
       await enterEmail(tab, this.email);
+      await enterPassword(tab, this.password);
       const result = await this.act(tab);
       if (result === 'done') {
         this.forget();
@@ -483,4 +583,4 @@ class AccountTab {
   }
 }
 
-module.exports = { AccountTab, DEFAULTS, dismissPopup, enterEmail, extendRounds, microsoftFrames, onLogin, Stop, MANAGE, EXTEND };
+module.exports = { AccountTab, DEFAULTS, dismissPopup, enterEmail, enterPassword, extendRounds, formOpen, microsoftFrames, NotPaid, onLogin, showPasswordBox, Stop, MANAGE, EXTEND, PASSWORD_BOX };

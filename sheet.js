@@ -13,6 +13,7 @@ function connectSheet(env) {
   async function ask(body) {
     for (let i = 1; ; i++) {
       let problem;
+      let offline = true;
       try {
         const res = await fetch(url, {
           method: 'POST',
@@ -24,20 +25,22 @@ function connectSheet(env) {
           const answer = JSON.parse(text);
           if (!answer.error) return answer;
           problem = answer.error;
+          offline = false;
         } else {
           problem = 'Google did not answer as expected. Check SHEET_APP_URL in .env, and that the web app is open to "Anyone".';
         }
       } catch (err) {
         problem = err.cause?.code || err.message;
       }
-      if (i === 5) throw new Error(`Google Sheet: ${problem}`);
+      if (i === 5) throw Object.assign(new Error(`Google Sheet: ${problem}`), { offline });
       await sleep(i * 1000);
     }
   }
 
   return {
     list: async () => (await ask({ action: 'list' })).rows,
-    write: ({ row, email }, status, error = '') => ask({ action: 'write', row, email, status, error }),
+    // change: { status, error, purchases }, each only when it should change
+    write: ({ row, email }, change) => ask({ action: 'write', row, email, ...change }),
   };
 }
 
