@@ -16,7 +16,7 @@
 // account.json holds as many emails as you like: { "emails": ["first@...", "second@..."] }
 // One run is one account. With more than one email you always say which.
 //
-// With a sheet.json, the emails come from the Google Sheet instead, one after the other:
+// With a .env file, the emails come from the Google Sheet instead, one after the other:
 //   node extend.js      every row with an empty Status, 6 months each
 //   node extend.js 3 5  only sheet row 5, 3 months, whatever its Status is
 // A row gets "Not done" when it starts and "Done" when all its months are paid. Error says why not.

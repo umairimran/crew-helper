@@ -4,5 +4,6 @@ history.json
 account.json
 manage-url.txt
 run.log
+.env
 sheet.json
 sheet-script.private.gs
