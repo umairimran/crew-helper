@@ -10,6 +10,8 @@
 //
 // A click that fails or is covered by a pop-up is logged, the pop-up is closed, and the pages
 // are looked at again. The one thing never repeated is Suscribirse: once per round, at most.
+// If that payment fails, you finish it by hand in Chrome and the script goes on by itself.
+
 // Ways to reach the cancel button, tried in this order until one works.
 const CANCEL_PAGES = [
   'https://account.microsoft.com/services/fortnite/details#billing', // has the "Cancel subscription" row
@@ -20,6 +22,7 @@ const MANAGE = '[data-m*=\'"id":"ManageButton"\']:visible';
 const EXTEND = '[data-m*=\'"id":"ExtendButton"\']:visible';
 const JOIN = '[data-m*=\'"id":"JoinButton"\']:visible';
 
+const LOGIN = /^(login\.live\.com|account\.live\.com|login\.microsoftonline\.com)$/;
 const CONFIRM = '#cancel-select-cancel, [role=dialog] button[aria-label="Cancel subscription"]';
 
 class Stop extends Error {}
@@ -34,7 +37,8 @@ const DEFAULTS = {
   signIn: 5 * 60 * 1000,
   round: 15 * 60 * 1000, // to get from the start of a round to Suscribirse
   paidPoll: 15000,
-  paid: 10 * 60 * 1000, // to type the CVV and for the purchase to finish
+  paid: 60 * 60 * 1000, // to type the CVV and for the purchase to finish
+  remind: 3 * 60 * 1000,
 };
 
 const clean = (text) => text.replace(/\s+/g, ' ').trim();
@@ -43,6 +47,18 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const isVisible = (locator) => locator.first().isVisible().catch(() => false);
 const appears = (locator, timeout) =>
   locator.first().waitFor({ state: 'visible', timeout }).then(() => true, () => false);
+
+const onLogin = (page) => URL.canParse(page.url()) && LOGIN.test(new URL(page.url()).hostname);
+
+// Enters the email if Microsoft asks for it. Never over something already typed.
+async function enterEmail(page, email) {
+  const box = page.locator('#usernameEntry').first();
+  if (!email || new URL(page.url()).hostname !== 'login.live.com' || !(await isVisible(box))) return false;
+  if (await box.inputValue({ timeout: 2000 })) return false;
+  await box.fill(email, { timeout: 5000 });
+  await box.press('Enter', { timeout: 5000 });
+  return true;
+}
 
 function microsoftFrames(page) {
   return page.frames().filter((f) => /^https:\/\/([\w-]+\.)*(xbox|microsoft)\.com\//.test(f.url()));
@@ -57,24 +73,38 @@ async function dismissPopup(tab) {
   else await tab.keyboard.press('Escape').catch(() => {});
 }
 
-async function extendRounds(page, rounds, price, options = {}) {
-  const opt = { ...DEFAULTS, ...options };
-  const crewUrl = page.url();
-  const account = new AccountTab(page.context(), opt);
+// progress.bought is raised after each confirmed payment, so the caller knows where a run stopped.
+async function extendRounds(page, account, rounds, price, crewUrl, progress) {
+  const { opt } = account;
+  const crew = { page };
   for (let n = 1; n <= rounds; n++) {
     console.log(`--- Round ${n} of ${rounds}`);
-    await untilSubscribeClicked(page, account, crewUrl, price, opt);
-    await untilPaid(page, account, crewUrl, opt);
-    console.log(`Round ${n} done: the payment went through.`);
+    await untilSubscribeClicked(crew, account, crewUrl, price, opt);
+    const date = await untilPaid(account, crewUrl, opt);
+    progress.bought++;
+    console.log(`Round ${n} done: the payment went through.${date ? ` Next charge on ${date}.` : ''}`);
   }
-  console.log(`All ${rounds} round(s) finished. Auto-renewal may be on again, so check it on the management page.`);
 }
 
-async function untilSubscribeClicked(page, account, crewUrl, price, opt) {
-  const deadline = Date.now() + opt.round;
+// The Crew tab, opened again if it was closed or crashed while Chrome is still there.
+async function crewTab(crew, context) {
+  if (!crew.page.isClosed() && !crew.crashed) return false;
+  if (!context.pages().length) throw new Stop('Chrome was closed.');
+  const old = crew.page;
+  crew.page = await context.newPage();
+  crew.crashed = false;
+  crew.watched = false;
+  await old.close().catch(() => {});
+  console.log('The Crew tab was closed, so it is opened again.');
+  return true;
+}
+
+async function untilSubscribeClicked(crew, account, crewUrl, price, opt) {
+  let deadline = Date.now() + opt.round;
   let loadedAt = 0; // 0 = the Crew page needs a (re)load
   let checkoutUntil = 0; // while the checkout is opening, leave the Crew page alone
   let restUntil = 0; // while Extender is expected after cancelling
+  let failures = 0; // clicks in a row that did not work
   let last = '';
   const say = (text) => {
     if (text !== last) console.log(text);
@@ -82,12 +112,30 @@ async function untilSubscribeClicked(page, account, crewUrl, price, opt) {
   };
 
   while (Date.now() < deadline) {
-    if (page.isClosed()) throw new Stop('The Crew page was closed.');
+    if (await crewTab(crew, account.context)) loadedAt = 0;
+    const { page } = crew;
+    if (!crew.watched) {
+      crew.watched = true;
+      page.once('crash', () => {
+        crew.crashed = true;
+      });
+    }
     try {
       if (!loadedAt) {
         await page.goto(crewUrl, { waitUntil: 'domcontentloaded' });
         loadedAt = Date.now();
         checkoutUntil = 0;
+      }
+
+      if (onLogin(page)) {
+        // Signed out during the run. Leave the page alone while you type; this does not use up the round's time.
+        say('Microsoft wants you to sign in again. Type your password or code in Chrome.');
+        await enterEmail(page, account.email);
+        deadline = Date.now() + opt.round;
+        loadedAt = Date.now();
+        checkoutUntil = 0;
+        await sleep(opt.look);
+        continue;
       }
 
       if (await clickSubscribe(page, account, price, opt)) return;
@@ -100,9 +148,10 @@ async function untilSubscribeClicked(page, account, crewUrl, price, opt) {
       } else if (await isVisible(page.locator(EXTEND))) {
         await clickBuy(page, EXTEND, price, opt);
         checkoutUntil = Date.now() + opt.checkout;
+        failures = 0;
         last = '';
       } else if (Date.now() - loadedAt > opt.settle && (await isVisible(page.locator(JOIN)))) {
-        say('Crew page shows UNIRSE, so there is no subscription to extend. Buying it first.');
+        say('Crew page shows UNIRSE: no subscription, or signed out. Clicking it.');
         await clickBuy(page, JOIN, price, opt);
         checkoutUntil = Date.now() + opt.checkout;
       } else if (Date.now() - loadedAt > opt.settle && Date.now() > restUntil && (await isVisible(page.locator(MANAGE)))) {
@@ -111,19 +160,26 @@ async function untilSubscribeClicked(page, account, crewUrl, price, opt) {
           restUntil = Date.now() + opt.cancelRest;
           loadedAt = 0;
           await page.bringToFront();
+        } else if (account.signingIn) {
+          deadline = Date.now() + opt.round;
         } else if (Date.now() - loadedAt > opt.stale * 3) {
           loadedAt = 0; // have a fresh look at the Crew page now and then
         }
       } else if (Date.now() - loadedAt > Math.min(opt.stale, opt.settle * 2)) {
-        say('Waiting for Extender. Reloading the Crew page.');
+        say(Date.now() < restUntil ? 'Waiting for Extender. Reloading the Crew page.' : 'Nothing to click on the Crew page yet. Reloading it.');
         loadedAt = 0;
       }
     } catch (err) {
       if (err instanceof Stop) throw err;
-      if (page.isClosed()) throw new Stop('The Crew page was closed.');
-      say(`Something was in the way, trying again: ${firstLine(err)}`);
-      if (!checkoutUntil) await dismissPopup(page);
-      if (loadedAt && Date.now() - loadedAt > opt.stale) loadedAt = 0;
+      if (!page.isClosed() && !crew.crashed) {
+        say(`Something was in the way, trying again: ${firstLine(err)}`);
+        if (!checkoutUntil && !onLogin(page)) await dismissPopup(page);
+        // Still in the way after two tries: a reload gets rid of most things.
+        if (++failures >= 2) {
+          failures = 0;
+          loadedAt = 0;
+        }
+      }
     }
     await sleep(opt.look);
   }
@@ -155,35 +211,32 @@ async function clickSubscribe(page, account, price, opt) {
     await page.bringToFront();
     // A dry run first: if something covers the button this fails without clicking, so it is safe to retry.
     if (!(await subscribe.click({ trial: true, timeout: opt.click }).then(() => true, () => false))) return false;
-    await subscribe.click({ timeout: opt.click }).catch(() => {
-      throw new Stop('Clicking Suscribirse had a problem. Check in Chrome whether you were charged.');
-    });
-    console.log('Clicked: Suscribirse. Type your CVV in Chrome now.');
+    // Whatever happens to this click, it counts as clicked, so it can never be a second payment.
+    await subscribe.click({ timeout: opt.click }).then(
+      () => console.log('Clicked: Suscribirse. Type your CVV in Chrome now.'),
+      () => console.log('Clicking Suscribirse had a problem. If Chrome still shows that button, click it yourself.'),
+    );
     return true;
   }
   return false;
 }
 
-// Paid = Extender is gone from the Crew page and only Administrar is left. Checked in the second
-// tab, so the tab where you type the CVV is never touched. Two readings in a row are needed, in
-// case Extender was only slow to load once.
-async function untilPaid(page, account, crewUrl, opt) {
+// Watches in the second tab, so the tab where you type the CVV is never touched. It never pays
+// again by itself: a declined card or wrong CVV is yours to sort out in Chrome, and then it goes on.
+async function untilPaid(account, crewUrl, opt) {
   const deadline = Date.now() + opt.paid;
-  let active = 0;
+  let remindAt = Date.now() + opt.remind;
+  account.readings = 0;
   while (Date.now() < deadline) {
     await sleep(opt.paidPoll);
-    if (page.isClosed()) throw new Stop('Chrome was closed before the payment was confirmed. Check whether you were charged.');
-    try {
-      const tab = await account.ensureOpen();
-      await tab.goto(crewUrl, { waitUntil: 'domcontentloaded' });
-      const loaded = await appears(tab.locator(`${MANAGE}, ${EXTEND}`), opt.stale);
-      active = loaded && !(await appears(tab.locator(EXTEND), opt.settle)) ? active + 1 : 0;
-    } catch {
-      active = 0; // a failed load says nothing; look again
-    }
-    if (active === 2) {
+    const check = await account.checkPaid(crewUrl);
+    if (check.paid) {
       account.forget();
-      return;
+      return check.date;
+    }
+    if (Date.now() > remindAt) {
+      remindAt = Date.now() + opt.remind;
+      console.log(`Not paid yet (the Crew page shows: ${check.state}). Finish the payment in Chrome. I will go on by myself after that.`);
     }
   }
   throw new Stop('Could not confirm the payment. Check in Chrome whether you were charged before running again.');
@@ -191,11 +244,23 @@ async function untilPaid(page, account, crewUrl, opt) {
 
 // The second tab. Each call does one thing, picked from what the page shows at that moment.
 class AccountTab {
-  constructor(context, opt) {
+  constructor(context, email, options = {}) {
     this.context = context;
-    this.opt = opt;
+    this.email = email;
+    this.opt = { ...DEFAULTS, ...options };
     this.tab = null;
+    this.chargeDate = null; // last "Next charge on" date seen
+    this.readings = 0;
+    this.joinReadings = 0;
+    this.signingIn = false;
+    this.last = '';
     this.forget();
+  }
+
+  // Prints a line once, not on every look.
+  say(text) {
+    if (text !== this.last) console.log(text);
+    this.last = text;
   }
 
   // The next cancel starts from a fresh page.
@@ -204,24 +269,96 @@ class AccountTab {
     this.cancelClicks = 0;
     this.manageClicks = 0;
     this.nextPage = 0;
+    this.failures = 0; // clicks in a row that did not work
+    this.blocked = false; // something was in the way on one of the pages
   }
 
   async ensureOpen() {
-    if (!this.tab || this.tab.isClosed()) {
+    if (!this.tab || this.tab.isClosed() || this.crashed) {
+      if (!this.context.pages().length) throw new Stop('Chrome was closed.');
+      const old = this.tab;
       this.tab = await this.context.newPage();
+      this.crashed = false;
+      this.tab.once('crash', () => {
+        this.crashed = true;
+      });
       this.forget();
+      await old?.close().catch(() => {});
     }
     return this.tab;
   }
 
-  async open() {
-    const url = CANCEL_PAGES[this.nextPage++];
-    console.log('Opening:', url);
-    this.cancelClicks = 0;
-    this.progressAt = Date.now();
-    // Going to a #link that is already open does not load it again, so reload it then.
+  // Going to a #link that is already open does not load it again, so reload it then.
+  async load(url) {
     if (this.tab.url() === url) await this.tab.reload({ waitUntil: 'domcontentloaded' });
     else await this.tab.goto(url, { waitUntil: 'domcontentloaded' });
+  }
+
+  async open() {
+    const url = CANCEL_PAGES[this.nextPage];
+    this.say(`Opening: ${url}`);
+    this.cancelClicks = 0;
+    await this.load(url);
+    // Only now: a page that did not load, say without internet, has not had its turn.
+    this.nextPage++;
+    this.progressAt = Date.now();
+  }
+
+  // What the Crew page shows: 'Extender', 'UNIRSE', 'Administrar', or 'nothing' if it did not load.
+  async readCrew(crewUrl) {
+    const tab = await this.ensureOpen();
+    await tab.goto(crewUrl, { waitUntil: 'domcontentloaded' });
+    if (!(await appears(tab.locator(`${MANAGE}, ${EXTEND}, ${JOIN}`), this.opt.stale))) return 'nothing';
+    if (await appears(tab.locator(EXTEND), this.opt.settle)) return 'Extender';
+    return (await isVisible(tab.locator(JOIN))) ? 'UNIRSE' : 'Administrar';
+  }
+
+  // The date in "Next charge on 2/25/2027" on the open page, which only an active subscription has.
+  async readChargeDate(wait) {
+    const text = this.tab.getByText(/Next charge on\s+[\d/]+/i).first();
+    if (!(await appears(text, wait))) return null;
+    const match = (await text.innerText({ timeout: 2000 })).match(/Next charge on\s+([\d/]+)/i);
+    return match && match[1];
+  }
+
+  // Paid = the Crew page has only Administrar left, and the subscription has a new charge date.
+  // Without a readable date, three readings in a row, in case Extender was only slow to load.
+  async checkPaid(crewUrl) {
+    let state = 'nothing';
+    try {
+      const tab = await this.ensureOpen();
+      if (onLogin(tab)) {
+        // You are signing in here, so leave the page alone.
+        await enterEmail(tab, this.email);
+        return { paid: false, state: 'sign-in needed in the second tab' };
+      }
+      state = await this.readCrew(crewUrl);
+      this.joinReadings = state === 'UNIRSE' ? this.joinReadings + 1 : 0;
+      if (this.joinReadings >= 3) {
+        // Signed out. UNIRSE leads to the sign-in; the payment button behind it is never clicked here.
+        this.joinReadings = 0;
+        console.log('Microsoft signed you out. Sign in again in the second tab, so the payment can be checked.');
+        await tab.locator(JOIN).first().click({ timeout: this.opt.click });
+        await tab.waitForURL((u) => LOGIN.test(u.hostname), { timeout: this.opt.stale, waitUntil: 'commit' });
+        await tab.bringToFront();
+        return { paid: false, state: 'sign-in needed in the second tab' };
+      }
+      if (state !== 'Administrar') {
+        this.readings = 0;
+        return { paid: false, state };
+      }
+      this.readings++;
+      await this.load(CANCEL_PAGES[0]);
+      const date = await this.readChargeDate(this.opt.settle);
+      if (date && date !== this.chargeDate) {
+        this.chargeDate = date;
+        return { paid: true, date };
+      }
+    } catch (err) {
+      if (err instanceof Stop) throw err;
+      if (state !== 'Administrar') this.readings = 0; // a failed load says nothing; look again
+    }
+    return { paid: this.readings >= 3, state };
   }
 
   // Returns true when there is nothing left to cancel and the Crew page should be looked at again.
@@ -230,6 +367,10 @@ class AccountTab {
     const tab = await this.ensureOpen();
     try {
       if (!this.progressAt) {
+        if (this.nextPage === CANCEL_PAGES.length && this.blocked) {
+          this.forget(); // no answer yet, only pop-ups: go through the pages again
+          return false;
+        }
         if (this.nextPage === CANCEL_PAGES.length) {
           console.log('There is nothing to cancel on any page. Checking the Crew page.');
           this.forget();
@@ -237,24 +378,37 @@ class AccountTab {
         }
         await this.open();
       }
+      await enterEmail(tab, this.email);
       const result = await this.act(tab);
       if (result === 'done') {
         this.forget();
         return true;
       }
-      if (result === 'progress') this.progressAt = Date.now();
+      if (result === 'progress') {
+        this.progressAt = Date.now();
+        this.failures = 0;
+      }
     } catch (err) {
-      if (tab.isClosed()) return false; // opened again on the next look
-      console.log('Something was in the way on the management page, trying again:', firstLine(err));
+      if (err instanceof Stop) throw err;
+      if (tab.isClosed() || this.crashed) return false; // opened again on the next look
+      this.say(`Something was in the way on the management page, trying again: ${firstLine(err)}`);
       // The cancel pop-up itself must stay open.
       if (!(await isVisible(tab.locator(CONFIRM)))) await dismissPopup(tab);
+      // Still in the way after two tries: a reload gets rid of most things.
+      if (this.progressAt) this.blocked = true;
+      if (this.progressAt && ++this.failures >= 2) {
+        this.failures = 0;
+        this.cancelClicks = 0;
+        await tab.reload({ waitUntil: 'domcontentloaded' }).catch(() => {});
+      }
     }
-    const signingIn = !tab.isClosed() && /(^|\.)login\./.test(new URL(tab.url()).hostname);
-    if (signingIn && Date.now() - this.progressAt > opt.settle && !this.askedSignIn) {
+    this.signingIn = !tab.isClosed() && onLogin(tab);
+    if (this.signingIn && Date.now() - this.progressAt > opt.settle && !this.askedSignIn) {
       this.askedSignIn = true;
       console.log('Microsoft wants you to sign in again in the management tab. Do that by hand.');
+      await tab.bringToFront().catch(() => {});
     }
-    if (Date.now() - this.progressAt > (signingIn ? opt.signIn : opt.stale)) this.progressAt = 0;
+    if (this.progressAt && Date.now() - this.progressAt > (this.signingIn ? opt.signIn : opt.stale)) this.progressAt = 0;
     return false;
   }
 
@@ -280,6 +434,7 @@ class AccountTab {
         return 'done';
       }
       // A different way each time, in case the page ignores one: mouse, keyboard, then the button inside.
+      this.chargeDate = (await this.readChargeDate(1000).catch(() => null)) || this.chargeDate;
       const way = this.cancelClicks++;
       if (way === 0) await cancel.getByText('Cancel subscription', { exact: true }).last().click({ timeout: opt.click });
       else if (way === 1) await cancel.press('Enter', { timeout: opt.click });
@@ -328,4 +483,4 @@ class AccountTab {
   }
 }
 
-module.exports = { DEFAULTS, extendRounds, microsoftFrames, dismissPopup, Stop, MANAGE, EXTEND };
+module.exports = { AccountTab, DEFAULTS, dismissPopup, enterEmail, extendRounds, microsoftFrames, onLogin, Stop, MANAGE, EXTEND };

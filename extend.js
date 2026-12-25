@@ -13,10 +13,34 @@
 //   node extend.js      buys 6 months in total; each one is a real charge
 //   node extend.js 2    buys 2 (from 1 to 6)
 // A first purchase made in the same run counts as one of them. Months bought in earlier runs do not.
+// Everything it prints also goes to run.log, with the time.
+const fs = require('fs');
+const path = require('path');
 const { chromium } = require('playwright-core');
 const config = require('./config.json');
-const { email, billing = {} } = require('./account.json');
-const { extendRounds, microsoftFrames, dismissPopup, MANAGE, EXTEND } = require('./rounds.js');
+const { AccountTab, dismissPopup, enterEmail, extendRounds, microsoftFrames, onLogin, MANAGE, EXTEND } = require('./rounds.js');
+
+for (const kind of ['log', 'error']) {
+  const print = console[kind].bind(console);
+  console[kind] = (...args) => {
+    print(...args);
+    try {
+      fs.appendFileSync(path.join(__dirname, 'run.log'), `${new Date().toLocaleString('sv')} ${args.join(' ')}\n`);
+    } catch {} // a full or locked disk must not stop a run
+  };
+}
+
+function readAccount() {
+  try {
+    return require('./account.json');
+  } catch (err) {
+    console.error(err.code === 'MODULE_NOT_FOUND'
+      ? 'There is no account.json in this folder. You can go on, but you type the email yourself.'
+      : 'account.json has a typing mistake, probably a missing quote or comma. You can go on, but you type the email yourself.');
+    return {};
+  }
+}
+const { email, billing = {} } = readAccount();
 
 const total = Number(process.argv[2] ?? 6);
 
@@ -24,18 +48,18 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Waits until the page shows that you are subscribed. Returns how many months were bought
 // on the way (1 for a new subscription, else 0), or null if it never got there.
-async function untilSubscribed(page) {
+async function untilSubscribed(page, account) {
   const isVisible = (locator) => locator.first().isVisible().catch(() => false);
   const button = (name) => page.getByRole('button', { name, exact: true });
   const shareData = page.getByRole('radio', { name: 'Share additional data' });
   // The button's id in Xbox's own data; steadier than its class names or language.
   const join = page.locator('button[data-m*=\'"id":"JoinButton"\']').first();
-  const emailBox = page.locator('#usernameEntry');
 
   let needJoin = true;
   let joinSeenAt = 0;
   let signedIn = false;
-  let emailDone = false;
+  let activeAt = Date.now(); // last time there was something to do
+  let checkAt = 0;
   let bought = 0;
   let checkout = [...CHECKOUT_STEPS];
   let last = '';
@@ -48,25 +72,33 @@ async function untilSubscribed(page) {
   while (Date.now() < deadline && !page.isClosed()) {
     try {
       const host = new URL(page.url()).hostname;
-      if (host === 'login.live.com') {
+      if (onLogin(page)) {
         needJoin = true; // the Crew page comes back with UNIRSE after the sign-in
         signedIn = true;
-        if (!emailDone && email && (await isVisible(emailBox))) {
-          await emailBox.fill(email, { timeout: 5000 });
-          await emailBox.press('Enter', { timeout: 5000 });
-          emailDone = true;
-          say('Email entered. Type your password or code in Chrome.');
-        }
+        activeAt = Date.now();
+        if (await enterEmail(page, email)) say('Email entered. Type your password or code in Chrome.');
       } else if (/(^|\.)(xbox|xboxlive)\.com$/.test(host)) {
         // Only on Xbox's own pages, so a similar button elsewhere is never clicked.
         if (await isVisible(page.locator(`${MANAGE}, ${EXTEND}`))) return bought;
 
+        // The page does not always change by itself after the first purchase, and reloading it
+        // could interrupt you, so look in the second tab now and then.
+        if (bought && Date.now() > checkAt) {
+          checkAt = Date.now() + account.opt.paidPoll;
+          if ((await account.checkPaid(config.url)).paid) {
+            account.forget();
+            return bought;
+          }
+        }
+
         if (await isVisible(button('Save & continue'))) {
           joinSeenAt = 0;
+          activeAt = Date.now();
           await button('Save & continue').click({ timeout: 5000 });
           say('Done: Save & continue');
         } else if (await isVisible(shareData)) {
           joinSeenAt = 0;
+          activeAt = Date.now();
           if ((await shareData.getAttribute('aria-checked')) !== 'true') await shareData.click({ timeout: 5000 });
           await page.locator('[role=radio][aria-checked=true]', { hasText: 'Share additional data' }).waitFor({ timeout: 5000 });
           await button('Continue').click({ timeout: 5000 });
@@ -76,6 +108,7 @@ async function untilSubscribed(page) {
             if (!(await doCheckoutStep(page, step))) continue;
             checkout = checkout.slice(checkout.indexOf(step) + 1);
             needJoin = false; // the checkout is already open
+            activeAt = Date.now();
             if (!checkout.length) say('Now type the card number, expiry and CVV in Chrome yourself.');
             break;
           }
@@ -84,15 +117,31 @@ async function untilSubscribed(page) {
             // After the sign-in, wait a little in case a setup screen is still loading.
             if (Date.now() - joinSeenAt > (signedIn ? 4000 : 500)) {
               const text = (await join.innerText({ timeout: 5000 })).replace(/\s+/g, ' ').trim();
+              if (signedIn) {
+                // Opened before the checkout, so it does not take the focus while you type the card.
+                await account.ensureOpen();
+                await page.bringToFront();
+              }
               await join.click({ timeout: 5000 });
               needJoin = false;
-              if (signedIn) bought = 1; // this one opens the checkout of a new subscription
+              activeAt = Date.now();
+              if (signedIn) {
+                bought = 1; // this one opens the checkout of a new subscription
+                checkAt = Date.now() + account.opt.paidPoll;
+              }
               say(`Clicked: ${text}`);
             }
           } else {
             joinSeenAt = 0;
           }
         }
+      }
+      // Nothing to do for a while, and no purchase going on: start over from the Crew page.
+      if (!bought && Date.now() - activeAt > account.opt.stale * 2) {
+        say('Nothing is happening, so the Crew page is opened again.');
+        activeAt = Date.now();
+        needJoin = true;
+        await page.goto(config.url, { waitUntil: 'domcontentloaded' });
       }
     } catch (err) {
       if (page.isClosed()) break;
@@ -102,6 +151,7 @@ async function untilSubscribed(page) {
     }
     await sleep(500);
   }
+  if (!page.isClosed()) console.log('Waited 30 minutes for the sign-in or the first purchase, so this run ends here.');
   return null;
 }
 
@@ -179,10 +229,19 @@ async function run(page) {
     }
   }
   console.log('Opened:', await page.title());
-  const bought = await untilSubscribed(page);
+  const account = new AccountTab(page.context(), email);
+  const bought = await untilSubscribed(page, account);
   if (bought === null) return;
   if (bought) console.log(`The first month is bought. That is 1 of ${total}.`);
-  await extendRounds(page, total - bought, config.price);
+  const progress = { bought };
+  try {
+    await extendRounds(page, account, total - bought, config.price, config.url, progress);
+    console.log(`Finished: ${total} of ${total} months bought. Auto-renewal may be on again, so check it on the management page.`);
+  } catch (err) {
+    const left = total - progress.bought;
+    console.log(`Confirmed in this run: ${progress.bought} of ${total}. If the last payment did not go through, finish with: node extend.js ${left}`);
+    throw err;
+  }
 }
 
 main().catch((err) => {
