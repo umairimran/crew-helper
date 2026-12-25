@@ -1,6 +1,6 @@
 // Runs inside the Google Sheet (Extensions -> Apps Script). It lets extend.js read the emails and
 // write Status and Error. It never sends out the Password column.
-// Copy sheet-script.private.gs instead of this file: that one has your own key filled in.
+// After pasting it there, put your SHEET_KEY from .env between the quotes below. Not in this file.
 const KEY = 'PUT-KEY-HERE';
 const SHEET = 'Accounts';
 

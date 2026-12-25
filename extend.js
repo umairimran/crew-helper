@@ -3,7 +3,7 @@
 // Opens the Crew page in a private Chrome session, like incognito: closing the window forgets
 // the login. Until you are subscribed it keeps looking at the page and does whatever it calls for:
 //   UNIRSE                        -> click it (again after the sign-in)
-//   Microsoft's sign-in           -> enter the email from account.json; you type the password or code
+//   Microsoft's sign-in           -> enter the email; you type the password or code
 //   Xbox's first-time screens     -> "Save & continue", "Share additional data" + "Continue"
 //   checkout without a saved card -> choose Visa/MasterCard; you fill in the card and address and
 //                                    finish that first purchase
@@ -12,20 +12,20 @@
 //
 //   node extend.js      buys 6 months in total; each one is a real charge
 //   node extend.js 2    buys 2 (from 1 to 6)
-//   node extend.js 6 2  buys 6 on the 2nd email in account.json
-// account.json holds as many emails as you like: { "emails": ["first@...", "second@..."] }
-// One run is one account. With more than one email you always say which.
 //
-// With a .env file, the emails come from the Google Sheet instead, one after the other:
+// With SHEET_APP_URL in .env, the emails come from the Google Sheet, one after the other:
 //   node extend.js      every row with an empty Status, 6 months each
 //   node extend.js 3 5  only sheet row 5, 3 months, whatever its Status is
 // A row gets "Not done" when it starts and "Done" when all its months are paid. Error says why not.
 // Rows that say "Not done" are skipped, because some of their months may be paid already.
 //
+// Without it, they come from EMAILS in .env, and "node extend.js 6 2" uses the 2nd one.
+//
 // A first purchase made in the same run counts as one of them. Months bought in earlier runs do not.
 // Everything it prints also goes to run.log, with the time.
 const fs = require('fs');
 const path = require('path');
+const { parseEnv } = require('util');
 const { chromium } = require('playwright-core');
 const config = require('./config.json');
 const { AccountTab, dismissPopup, enterEmail, extendRounds, microsoftFrames, onLogin, MANAGE, EXTEND } = require('./rounds.js');
@@ -41,19 +41,17 @@ for (const kind of ['log', 'error']) {
   };
 }
 
-function readEmails() {
-  let account;
+// Everything private is in .env, which never goes to GitHub:
+//   SHEET_APP_URL, SHEET_KEY   the Google Sheet
+//   EMAILS                     only used without a sheet; put a comma between them
+function readSettings() {
   try {
-    account = require('./account.json');
-  } catch (err) {
-    console.error(err.code === 'MODULE_NOT_FOUND'
-      ? 'There is no account.json in this folder. You can go on, but you type the email yourself.'
-      : 'account.json has a typing mistake, probably a missing quote or comma. You can go on, but you type the email yourself.');
-    return [];
+    return parseEnv(fs.readFileSync(path.join(__dirname, '.env'), 'utf8').replace(/^\uFEFF/, ''));
+  } catch {
+    throw new Error('There is no .env file in this folder.');
   }
-  // "email" is the older form, with one address.
-  return [account.emails ?? account.email ?? []].flat().map((e) => String(e).trim()).filter(Boolean);
 }
+
 const total = Number(process.argv[2] ?? 6);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -189,12 +187,13 @@ async function main() {
   if (!Number.isInteger(total) || total < 1 || total > 6) {
     throw new Error('Use a number of months from 1 to 6, for example: node extend.js 2');
   }
-  const sheet = connectSheet();
-  await (sheet ? runSheet(sheet) : runAccountFile());
+  const env = readSettings();
+  const sheet = connectSheet(env);
+  await (sheet ? runSheet(sheet) : runList((env.EMAILS || '').split(',').map((e) => e.trim()).filter(Boolean)));
 }
 
-async function runAccountFile() {
-  const emails = readEmails();
+async function runList(emails) {
+  if (!emails.length) throw new Error('Fill in SHEET_APP_URL (your Google Sheet) or EMAILS in the .env file.');
   const which = Number(process.argv[3] ?? 1); // counted from 1
   if (process.argv[3] === undefined ? emails.length > 1 : !(Number.isInteger(which) && which >= 1 && which <= emails.length)) {
     // Straight to the screen, so the addresses do not end up in run.log.
