@@ -5,13 +5,16 @@
 //   UNIRSE                        -> click it (again after the sign-in)
 //   Microsoft's sign-in           -> enter the email from account.json; you type the password or code
 //   Xbox's first-time screens     -> "Save & continue", "Share additional data" + "Continue"
-//   checkout without a saved card -> choose Visa/MasterCard, fill in the name and billing address;
-//                                    you type the card details and finish that first purchase
+//   checkout without a saved card -> choose Visa/MasterCard; you fill in the card and address and
+//                                    finish that first purchase
 // Once you are subscribed, it runs the extension rounds (see rounds.js). In those it does click
 // Suscribirse; you type the CVV.
 //
 //   node extend.js      buys 6 months in total; each one is a real charge
 //   node extend.js 2    buys 2 (from 1 to 6)
+//   node extend.js 6 2  buys 6 on the 2nd email in account.json
+// account.json holds as many emails as you like: { "emails": ["first@...", "second@..."] }
+// One run is one account. With more than one email you always say which.
 // A first purchase made in the same run counts as one of them. Months bought in earlier runs do not.
 // Everything it prints also goes to run.log, with the time.
 const fs = require('fs');
@@ -30,17 +33,21 @@ for (const kind of ['log', 'error']) {
   };
 }
 
-function readAccount() {
+function readEmails() {
+  let account;
   try {
-    return require('./account.json');
+    account = require('./account.json');
   } catch (err) {
     console.error(err.code === 'MODULE_NOT_FOUND'
       ? 'There is no account.json in this folder. You can go on, but you type the email yourself.'
       : 'account.json has a typing mistake, probably a missing quote or comma. You can go on, but you type the email yourself.');
-    return {};
+    return [];
   }
+  // "email" is the older form, with one address.
+  return [account.emails ?? account.email ?? []].flat().map((e) => String(e).trim()).filter(Boolean);
 }
-const { email, billing = {} } = readAccount();
+const emails = readEmails();
+const which = Number(process.argv[3] ?? 1); // counted from 1
 
 const total = Number(process.argv[2] ?? 6);
 
@@ -49,6 +56,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Waits until the page shows that you are subscribed. Returns how many months were bought
 // on the way (1 for a new subscription, else 0), or null if it never got there.
 async function untilSubscribed(page, account) {
+  const { email } = account;
   const isVisible = (locator) => locator.first().isVisible().catch(() => false);
   const button = (name) => page.getByRole('button', { name, exact: true });
   const shareData = page.getByRole('radio', { name: 'Share additional data' });
@@ -109,7 +117,7 @@ async function untilSubscribed(page, account) {
             checkout = checkout.slice(checkout.indexOf(step) + 1);
             needJoin = false; // the checkout is already open
             activeAt = Date.now();
-            if (!checkout.length) say('Now type the card number, expiry and CVV in Chrome yourself.');
+            if (!checkout.length) say('Now fill in the card and address in Chrome yourself.');
             break;
           }
           if (needJoin && (await isVisible(join))) {
@@ -155,35 +163,18 @@ async function untilSubscribed(page, account) {
   return null;
 }
 
-// Form field id -> key in account.json "billing". Never put card numbers here.
-const BILLING_FIELDS = {
-  accountHolderName: 'cardholderName',
-  address_line1: 'addressLine1',
-  address_line2: 'addressLine2',
-  city: 'city',
-  region: 'region',
-  postal_code: 'postalCode',
-};
-
-async function fillBilling(frame) {
-  for (const [id, key] of Object.entries(BILLING_FIELDS)) {
-    if (billing[key]) await frame.locator(`#${id}`).fill(String(billing[key]), { timeout: 5000 });
-  }
-}
-
 const CHECKOUT_STEPS = [
   { name: 'Agrega un método de pago', selector: 'button:has-text("Agrega un método de pago")' },
   { name: 'Tarjeta de crédito o de débito (Visa/MasterCard)', selector: '#displayId_credit_card_visa_mc' },
-  { name: 'Name and billing address', selector: '#address_line1', run: fillBilling },
 ];
 
 // The checkout can sit in a frame inside the Xbox page, so look in every Microsoft frame.
 // Returns true once the step is done; a step that fails throws and is tried again later.
-async function doCheckoutStep(page, { name, selector, run }) {
+async function doCheckoutStep(page, { name, selector }) {
   for (const frame of microsoftFrames(page)) {
     const target = frame.locator(selector).first();
     if (!(await target.isVisible().catch(() => false))) continue;
-    await (run ? run(frame) : target.click({ timeout: 5000 }));
+    await target.click({ timeout: 5000 });
     console.log('Done:', name);
     return true;
   }
@@ -194,6 +185,12 @@ async function main() {
   if (!Number.isInteger(total) || total < 1 || total > 6) {
     throw new Error('Use a number of months from 1 to 6, for example: node extend.js 2');
   }
+  if (process.argv[3] === undefined ? emails.length > 1 : !(Number.isInteger(which) && which >= 1 && which <= emails.length)) {
+    // Straight to the screen, so the addresses do not end up in run.log.
+    process.stdout.write(emails.map((e, i) => `  ${i + 1}  ${e}\n`).join(''));
+    throw new Error(`Say which email to use, from 1 to ${emails.length}. For example, for number 1: node extend.js ${total} 1`);
+  }
+  if (emails.length > 1) console.log(`Using email number ${which} of ${emails.length}.`);
   const browser = await chromium.launch({ channel: 'chrome', headless: false });
   const context = await browser.newContext({ viewport: null });
   // Finished when the last tab is closed, or Chrome itself goes away.
@@ -229,7 +226,7 @@ async function run(page) {
     }
   }
   console.log('Opened:', await page.title());
-  const account = new AccountTab(page.context(), email);
+  const account = new AccountTab(page.context(), emails[which - 1]);
   const bought = await untilSubscribed(page, account);
   if (bought === null) return;
   if (bought) console.log(`The first month is bought. That is 1 of ${total}.`);
@@ -239,7 +236,7 @@ async function run(page) {
     console.log(`Finished: ${total} of ${total} months bought. Auto-renewal may be on again, so check it on the management page.`);
   } catch (err) {
     const left = total - progress.bought;
-    console.log(`Confirmed in this run: ${progress.bought} of ${total}. If the last payment did not go through, finish with: node extend.js ${left}`);
+    console.log(`Confirmed in this run: ${progress.bought} of ${total}. If the last payment did not go through, finish with: node extend.js ${left}${emails.length > 1 ? ` ${which}` : ''}`);
     throw err;
   }
 }
