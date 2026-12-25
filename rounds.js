@@ -5,6 +5,9 @@
 //
 // Every round is a real charge, so anything unexpected throws a Stop. Nothing that
 // costs money is ever retried.
+const fs = require('fs');
+const path = require('path');
+
 const SERVICES_URL = 'https://account.microsoft.com/services?lang=en-US';
 const MANAGE = '[data-m*=\'"id":"ManageButton"\']:visible';
 const EXTEND = '[data-m*=\'"id":"ExtendButton"\']:visible';
@@ -12,6 +15,8 @@ const EXTEND = '[data-m*=\'"id":"ExtendButton"\']:visible';
 class Stop extends Error {}
 
 const DEFAULTS = {
+  // Link of the page with the Cancel button, saved the first time. Kept out of Git: it may identify you.
+  manageUrlFile: path.join(__dirname, 'manage-url.txt'),
   extendTries: 6, // reloads while waiting for the Extend button
   extendWait: 10000, // per reload
   offerWait: 5000, // Administrar can show up before Extender does
@@ -105,8 +110,25 @@ async function readNextCharge(account, opt) {
   return found && new Date(Date.UTC(found[2], found[0] - 1, found[1]));
 }
 
-// Returns true if it cancelled, false if there was nothing to cancel or Microsoft refused.
-async function cancelCrew(account, opt) {
+// Both the button and the check carry Fortnite's own id, so another subscription is never cancelled.
+const cancelButton = (account) => account.locator('button[data-bi-id="Fortnite-billing-cancel"]').first();
+
+// Opens the saved manage page directly. False if there is no saved link or it no longer works.
+async function openSavedManagePage(account, opt) {
+  if (!fs.existsSync(opt.manageUrlFile)) return false;
+  const url = fs.readFileSync(opt.manageUrlFile, 'utf8').trim();
+  if (!url.startsWith('https://account.microsoft.com/')) return false;
+  await account.goto(url, { waitUntil: 'domcontentloaded' });
+  if (await visible(cancelButton(account), opt.cancelWait)) {
+    console.log('Opened the saved manage page directly.');
+    return true;
+  }
+  console.log('The saved manage page has no Cancel button, so going through Subscriptions.');
+  return false;
+}
+
+// Subscriptions -> Fortnite Crew -> Manage, and saves the link for next time.
+async function openManagePage(account, opt) {
   const title = await openServices(account, opt);
   const toggle = account.locator(`[role=button][aria-labelledby="${await title.getAttribute('id')}"]`).first();
   if ((await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click({ timeout: 10000 });
@@ -120,13 +142,21 @@ async function cancelCrew(account, opt) {
     return false;
   }
   await manage.click({ timeout: 10000 });
-
-  // Both of these carry Fortnite's own id, so another subscription is never cancelled.
-  const cancel = account.locator('button[data-bi-id="Fortnite-billing-cancel"]').first();
-  if (!(await visible(cancel, opt.cancelWait))) {
+  if (!(await visible(cancelButton(account), opt.cancelWait))) {
     console.log('No "Cancel subscription" button, so it is probably cancelled already. Going back to the Crew page.');
     return false;
   }
+  if (account.url().startsWith('https://account.microsoft.com/') && account.url() !== SERVICES_URL) {
+    fs.writeFileSync(opt.manageUrlFile, account.url() + '\n');
+    console.log('Saved the manage page link for next time.');
+  }
+  return true;
+}
+
+// Returns true if it cancelled, false if there was nothing to cancel or Microsoft refused.
+async function cancelCrew(account, opt) {
+  if (!(await openSavedManagePage(account, opt)) && !(await openManagePage(account, opt))) return false;
+  const cancel = cancelButton(account);
   await cancel.click({ timeout: 10000 });
 
   const confirm = account.locator('#cancel-select-cancel');
@@ -203,4 +233,4 @@ async function waitForActive(account, before, opt) {
   throw new Stop('Could not confirm the purchase. Check in Chrome whether you were charged before running again.');
 }
 
-module.exports = { extendRounds, microsoftFrames, Stop, MANAGE, EXTEND };
+module.exports = { DEFAULTS, extendRounds, microsoftFrames, Stop, MANAGE, EXTEND };
