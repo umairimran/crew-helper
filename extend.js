@@ -16,6 +16,8 @@
 // With SHEET_APP_URL in .env, the emails come from the Google Sheet, one after the other:
 //   node extend.js      every row with an empty Status, 6 months each
 //   node extend.js 3 5  only sheet row 5, 3 months, whatever its Status is
+//   node extend.js test only the @example.com rows: opens the login page, types the email without
+//                       sending it, closes Chrome and writes "Done". Buys nothing.
 // A row gets "Not done" when it starts and "Done" when all its months are paid. Error says why not.
 // Rows that say "Not done" are skipped, because some of their months may be paid already.
 //
@@ -52,7 +54,9 @@ function readSettings() {
   }
 }
 
-const total = Number(process.argv[2] ?? 6);
+const testing = process.argv[2] === 'test';
+const total = testing ? 0 : Number(process.argv[2] ?? 6);
+const isTestEmail = (email) => /@example\.com$/i.test(email);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -184,11 +188,12 @@ async function doCheckoutStep(page, { name, selector }) {
 }
 
 async function main() {
-  if (!Number.isInteger(total) || total < 1 || total > 6) {
+  if (!testing && (!Number.isInteger(total) || total < 1 || total > 6)) {
     throw new Error('Use a number of months from 1 to 6, for example: node extend.js 2');
   }
   const env = readSettings();
   const sheet = connectSheet(env);
+  if (testing && !sheet) throw new Error('The test needs the Google Sheet. Fill in SHEET_APP_URL in the .env file.');
   await (sheet ? runSheet(sheet) : runList((env.EMAILS || '').split(',').map((e) => e.trim()).filter(Boolean)));
 }
 
@@ -206,7 +211,8 @@ async function runList(emails) {
 }
 
 async function runSheet(sheet) {
-  const rows = await sheet.list();
+  // Test emails only in a test and real ones only in a real run, so neither marks the other as done.
+  const rows = (await sheet.list()).filter((r) => isTestEmail(r.email) === testing);
   let todo;
   if (process.argv[3] !== undefined) {
     todo = rows.filter((r) => r.row === Number(process.argv[3]));
@@ -218,7 +224,7 @@ async function runSheet(sheet) {
     const skipped = rows.filter((r) => !todo.includes(r) && r.status !== 'Done').map((r) => r.row);
     if (skipped.length) console.log(`Skipping row ${skipped.join(', ')}: "Not done" from before, or the same email twice.`);
   }
-  console.log(`${todo.length} email(s) to do from the Google Sheet, ${total} month(s) each.`);
+  console.log(`${todo.length} email(s) to do from the Google Sheet, ${testing ? 'login page only' : `${total} month(s) each`}.`);
 
   for (const [i, entry] of todo.entries()) {
     console.log(`=== Email ${i + 1} of ${todo.length} (sheet row ${entry.row})`);
@@ -227,7 +233,7 @@ async function runSheet(sheet) {
     const result = await runAccount(entry.email, {
       again: ` ${entry.row}`,
       onResult: async ({ error, bought }) => {
-        if (error) await sheet.write(entry, 'Not done', `${error} (${bought} of ${total} months confirmed)`);
+        if (error) await sheet.write(entry, 'Not done', testing ? error : `${error} (${bought} of ${total} months confirmed)`);
         else await sheet.write(entry, 'Done');
         console.log(`Sheet row ${entry.row}: ${error ? 'Not done' : 'Done'}`);
       },
@@ -258,14 +264,14 @@ async function runAccount(email, { again, stayOpen = false, onResult = async () 
     });
     const page = await context.newPage();
     try {
-      await run(page, email, again, result);
+      await (testing ? testLogin(page, email) : run(page, email, again, result));
     } catch (err) {
       result.error = err.message.split('\n')[0];
       result.closedEarly = isClosed || !browser.isConnected() || !context.pages().length;
       console.error('STOPPED:', result.error);
     }
     await onResult(result);
-    if (result.error || stayOpen) {
+    if ((result.error && !testing) || stayOpen) {
       if (!isClosed) console.log(stayOpen ? 'Close the Chrome window when you are finished.' : 'Look at Chrome, then close it to go on with the next email.');
       await closed;
     }
@@ -274,6 +280,27 @@ async function runAccount(email, { again, stayOpen = false, onResult = async () 
   }
   console.log('Chrome closed. The login from this session is gone.');
   return result;
+}
+
+// Gets to Microsoft's login page and types the email, without sending it.
+async function testLogin(page, email) {
+  const join = page.locator('button[data-m*=\'"id":"JoinButton"\']').first();
+  const box = page.locator('#usernameEntry');
+  for (let i = 1; i <= 3; i++) {
+    try {
+      await page.goto(config.url, { waitUntil: 'domcontentloaded' });
+      await join.click({ timeout: 20000 });
+      await box.waitFor({ timeout: 20000 });
+      await box.fill(email, { timeout: 5000 });
+      console.log('The login page is open and the email is typed in.');
+      await sleep(1500); // long enough to see it
+      return;
+    } catch (err) {
+      if (page.isClosed()) throw new Error('Chrome was closed.');
+      console.log(`Try ${i} of 3 did not reach the login page: ${err.message.split('\n')[0]}`);
+    }
+  }
+  throw new Error('The login page did not open.');
 }
 
 async function run(page, email, again, progress) {
